@@ -381,30 +381,40 @@ mod tests {
 
     #[test]
     fn test_removed_nested_build_file_reruns_the_enclosing_package() {
-        // `pkg`'s globs take `pkg/sub`'s files back once `pkg/sub/BUCK` is gone, so `pkg` must
-        // be listed again, not only the removed package.
-        let base = Targets::new(vec![
+        // `pkg`'s globs take `pkg/sub`'s files back once `pkg/sub/BUCK` is gone, and give them up
+        // when it appears, so `pkg` must be listed again as well as `pkg/sub` itself.
+        let import = |pkg: &str| {
             TargetsEntry::Import(BuckImport {
-                file: CellPath::new("foo//pkg/BUCK"),
+                file: CellPath::new(&format!("foo//{pkg}/BUCK")),
                 imports: Box::new([]),
-                package: Some(Package::new("foo//pkg")),
-            }),
-            TargetsEntry::Import(BuckImport {
-                file: CellPath::new("foo//pkg/sub/BUCK"),
-                imports: Box::new([]),
-                package: Some(Package::new("foo//pkg/sub")),
-            }),
-        ]);
+                package: Some(Package::new(&format!("foo//{pkg}"))),
+            })
+        };
         let cells = CellInfo::testing();
-        for status in [
-            Status::Removed(CellPath::new("foo//pkg/sub/BUCK")),
-            Status::Added(CellPath::new("foo//pkg/sub/BUCK")),
+        for (base, status, sub) in [
+            (
+                vec![import("pkg"), import("pkg/sub")],
+                Status::Removed(CellPath::new("foo//pkg/sub/BUCK")),
+                PackageStatus::Unknown,
+            ),
+            (
+                vec![import("pkg")],
+                Status::Added(CellPath::new("foo//pkg/sub/BUCK")),
+                PackageStatus::Present,
+            ),
         ] {
             let changes = Changes::testing(&[status.clone()]);
-            let rerun_result = rerun(&cells, &base, &changes).unwrap().unwrap();
+            let rerun_result = rerun(&cells, &Targets::new(base), &changes)
+                .unwrap()
+                .unwrap();
             assert_eq!(
                 rerun_result.get(&Package::new("foo//pkg")),
                 Some(&PackageStatus::Present),
+                "{status:?}"
+            );
+            assert_eq!(
+                rerun_result.get(&Package::new("foo//pkg/sub")),
+                Some(&sub),
                 "{status:?}"
             );
         }
