@@ -83,7 +83,7 @@ pub fn rerun(
         &all_packages,
     )));
     // targets that are affected due to source file changes
-    res.extend(add_present(rerun_globs(&changes, &all_packages)));
+    res.extend(add_present(rerun_globs(cells, &changes, &all_packages)?));
 
     // We extend with this set last, since it may insert PackageStatus::Unknown
     // which need to take precedence over the above.
@@ -213,7 +213,11 @@ fn rerun_build_file_existence(
 }
 
 /// Figure out which targets should rerun because the list of source files (as visible by glob) changed
-fn rerun_globs(changes: &Changes, all_packages: &HashSet<&Package>) -> HashSet<Package> {
+fn rerun_globs(
+    cells: &CellInfo,
+    changes: &Changes,
+    all_packages: &HashSet<&Package>,
+) -> anyhow::Result<HashSet<Package>> {
     // find parent of the source file and see if it can find a build file
     // recusively look up package that contains this file
     let mut res = HashSet::new();
@@ -221,7 +225,14 @@ fn rerun_globs(changes: &Changes, all_packages: &HashSet<&Package>) -> HashSet<P
         match file {
             Status::Added(x) | Status::Removed(x) => {
                 let cell_relative_path = x.path();
-                let path = Path::new(cell_relative_path.as_str()).parent();
+                let mut path = Path::new(cell_relative_path.as_str()).parent();
+                // A build file that appears or disappears moves its directory's files out of or
+                // into the package enclosing that directory, whose globs then change. Its own
+                // package is handled by `rerun_build_file_existence`; a removed one is still in
+                // the base, so searching from it would stop there and miss the enclosing package.
+                if x.is_target_file(cells)? {
+                    path = path.and_then(Path::parent);
+                }
                 let cell = x.cell();
                 let package = find_closest_enclosing_package(path, all_packages, &cell);
                 if let Some(p) = package {
@@ -233,7 +244,7 @@ fn rerun_globs(changes: &Changes, all_packages: &HashSet<&Package>) -> HashSet<P
             }
         }
     }
-    res
+    Ok(res)
 }
 
 // given a path, return the closest package that includes this path
@@ -313,7 +324,8 @@ mod tests {
             Status::Removed(CellPath::new("fbcode//pkg/world/hello.rs")), // modify fbcode//pkg
             Status::Added(CellPath::new("fbcode//pkg/hello/another.rs")), // modify fbcode//pkg/hello
         ]);
-        let changed_package = rerun_globs(&changes, &package_set(&base));
+        let changed_package =
+            rerun_globs(&CellInfo::testing(), &changes, &package_set(&base)).unwrap();
         assert!(
             changed_package.contains(&Package::new("fbcode//pkg")),
             "expected fbcode//pkg to be marked changed (files added/removed in it)"
@@ -365,6 +377,37 @@ mod tests {
         let (changed, _) = rerun_starlark(&cells, &base, &changes).unwrap();
         assert_eq!(changed.len(), 1);
         assert!(changed.contains(&Package::new("fbcode//broken")));
+    }
+
+    #[test]
+    fn test_removed_nested_build_file_reruns_the_enclosing_package() {
+        // `pkg`'s globs take `pkg/sub`'s files back once `pkg/sub/BUCK` is gone, so `pkg` must
+        // be listed again, not only the removed package.
+        let base = Targets::new(vec![
+            TargetsEntry::Import(BuckImport {
+                file: CellPath::new("foo//pkg/BUCK"),
+                imports: Box::new([]),
+                package: Some(Package::new("foo//pkg")),
+            }),
+            TargetsEntry::Import(BuckImport {
+                file: CellPath::new("foo//pkg/sub/BUCK"),
+                imports: Box::new([]),
+                package: Some(Package::new("foo//pkg/sub")),
+            }),
+        ]);
+        let cells = CellInfo::testing();
+        for status in [
+            Status::Removed(CellPath::new("foo//pkg/sub/BUCK")),
+            Status::Added(CellPath::new("foo//pkg/sub/BUCK")),
+        ] {
+            let changes = Changes::testing(&[status.clone()]);
+            let rerun_result = rerun(&cells, &base, &changes).unwrap().unwrap();
+            assert_eq!(
+                rerun_result.get(&Package::new("foo//pkg")),
+                Some(&PackageStatus::Present),
+                "{status:?}"
+            );
+        }
     }
 
     #[test]
